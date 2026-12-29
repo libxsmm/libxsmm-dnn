@@ -63,6 +63,9 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
     - name: ${{ matrix.name }}
       run: libxsmm/scripts/tool_test.sh ${{ matrix.test }}
 

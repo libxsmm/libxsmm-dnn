@@ -57,6 +57,9 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
     - name: ${{ matrix.test }}
       run: libxsmm/scripts/tool_test.sh tests/conv/kernel_test/${{ matrix.test }}.slurm
 
@@ -90,6 +93,9 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
     - name: ${{ matrix.name }}
       run: libxsmm/scripts/tool_test.sh ${{ matrix.test }}
 
@@ -108,6 +114,9 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
     - name: fullyconnected MLP (FP32)
       run: libxsmm/scripts/tool_test.sh 1
 
