@@ -3,6 +3,8 @@ name: LIBXSMM-DNN
 on:
   workflow_dispatch:
   push:
+  # fork PRs only (need maintainer approval); this repository's branches are tested on push
+  pull_request:
 
 # a newer push supersedes a branch's running/pending tests; every main commit is tested
 concurrency:
@@ -31,6 +33,7 @@ env:
 jobs:
   Conv:
     name: ${{ matrix.test }}
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: [ self-hosted, pcl-tiergarten ]
     timeout-minutes: 1440
     strategy:
@@ -52,12 +55,14 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
     - name: ${{ matrix.test }}
       run: libxsmm/scripts/tool_test.sh tests/conv/kernel_test/${{ matrix.test }}.slurm
 
   Topology:
     name: ${{ matrix.name }}
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: [ self-hosted, pcl-tiergarten ]
     timeout-minutes: 1440
     strategy:
@@ -83,12 +88,14 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
     - name: ${{ matrix.name }}
       run: libxsmm/scripts/tool_test.sh ${{ matrix.test }}
 
   FC:
     name: fullyconnected MLP (FP32)
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: [ self-hosted, pcl-tiergarten ]
     timeout-minutes: 1440
     env:
@@ -99,15 +106,17 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
     - name: fullyconnected MLP (FP32)
       run: libxsmm/scripts/tool_test.sh 1
 
-  # required status check (branch protection); always() turns a cancelled run into a failure
+  # required status check (branch protection); always() turns a cancelled run into a failure;
+  # a skipped same-repo PR run must not post a (passing) check under the required name
   Status:
-    name: libxsmm-dnn
+    name: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'libxsmm-dnn' || 'libxsmm-dnn (tested on push)' }}
     needs: [ Conv, Topology, FC ]
-    if: always()
+    if: always() && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
     - name: All jobs succeeded

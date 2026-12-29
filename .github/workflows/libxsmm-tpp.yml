@@ -3,6 +3,8 @@ name: LIBXSMM-DNN TPP
 on:
   workflow_dispatch:
   push:
+  # fork PRs only (need maintainer approval); this repository's branches are tested on push
+  pull_request:
 
 # a newer push supersedes a branch's running/pending tests; every main commit is tested
 concurrency:
@@ -27,6 +29,7 @@ env:
 jobs:
   Test:
     name: ${{ matrix.name }}
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: [ self-hosted, pcl-tiergarten ]
     timeout-minutes: 1440
     strategy:
@@ -58,15 +61,17 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
         submodules: true
     - name: ${{ matrix.name }}
       run: libxsmm/scripts/tool_test.sh ${{ matrix.test }}
 
-  # required status check (branch protection); always() turns a cancelled run into a failure
+  # required status check (branch protection); always() turns a cancelled run into a failure;
+  # a skipped same-repo PR run must not post a (passing) check under the required name
   Status:
-    name: libxsmm-tpp
+    name: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'libxsmm-tpp' || 'libxsmm-tpp (tested on push)' }}
     needs: [ Test ]
-    if: always()
+    if: always() && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
     - name: All jobs succeeded
