@@ -1,0 +1,132 @@
+name: LIBXSMM-DNN
+
+on:
+  workflow_dispatch:
+  push:
+  # fork PRs only (need maintainer approval); this repository's branches are tested on push
+  pull_request:
+
+# a newer push supersedes a branch's running/pending tests; every main commit is tested
+concurrency:
+  group: dnn-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PIPELINE: libxsmm-dnn
+  JOBID: ${{ github.run_id }}
+  BUILD_USER: ${{ github.actor }}
+  # tool_test.sh (libxsmm 2.1.0) otherwise runs "su $USER", which prompts for a password
+  USER: ""
+  RANDOMEX: "clang-system gcc-system intel-next"
+  LIBXSMM_VERBOSE_BANNER: 0
+  LIBXSMM_VERBOSE: 4
+  TOOL_ENABLED: 0
+  ENV_PYTHON: 1
+  CONFIG: "random"
+  FORTRAN: 0
+  ARTOFF: 1
+  SYM: 2
+
+jobs:
+  Conv:
+    name: ${{ matrix.test }}
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: [ self-hosted, pcl-tiergarten ]
+    timeout-minutes: 1440
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+        - allconv_f32_ppad_skx_01_07thr
+        - allconv_f32_ppad_skx_01_13thr
+        - allconv_f32_ppad_skx_01_28thr
+        - allconv_f32_ppad_skx_11_07thr
+        - allconv_f32_ppad_skx_11_13thr
+        - allconv_f32_ppad_skx_28_16thr
+        - allconv_f32_ppad_skx_28_28thr
+        - allconv_f32_ppad_skx_50_28thr_fwd
+        - allconv_f32_ppad_skx_50_28thr_bwd
+        - allconv_f32_ppad_skx_50_28thr_upd
+    env:
+      STEPNAME: ${{ matrix.test }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
+    - name: ${{ matrix.test }}
+      run: libxsmm/scripts/tool_test.sh tests/conv/kernel_test/${{ matrix.test }}.slurm
+
+  Topology:
+    name: ${{ matrix.name }}
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: [ self-hosted, pcl-tiergarten ]
+    timeout-minutes: 1440
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { name: ResNet-50, test: 1 }
+        - { name: AlexNet, test: 2 }
+        - { name: Overfeat, test: 3 }
+        - { name: GoogleNet-v1, test: 4 }
+        - { name: GoogleNet-v3, test: 5 }
+        - { name: dcGAN, test: 6, config: intel-2015, dbg: 1 }
+        - { name: VGGa, test: 7 }
+        - { name: DeepBench, test: 8 }
+    env:
+      STEPNAME: ${{ matrix.name }}
+      CONFIG: ${{ matrix.config || 'random' }}
+      DBG: ${{ matrix.dbg || 0 }}
+      TESTSET: test-conv
+      LIBXSMM_TARGETS: "hsw cpuid"
+      MB_THREADS: "56_56"
+      PASSES: "f32_A bf16_A"
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
+    - name: ${{ matrix.name }}
+      run: libxsmm/scripts/tool_test.sh ${{ matrix.test }}
+
+  FC:
+    name: fullyconnected MLP (FP32)
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: [ self-hosted, pcl-tiergarten ]
+    timeout-minutes: 1440
+    env:
+      STEPNAME: fullyconnected MLP (FP32)
+      OMP_PROC_BIND: close
+      OMP_PLACES: threads
+      TESTSET: test-fc
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        submodules: true
+    # checkout does not clean submodules: a previous job's libxsmm build (other compiler) would be reused
+    - name: Clean submodules
+      run: git submodule foreach --recursive git clean -ffdxq
+    - name: fullyconnected MLP (FP32)
+      run: libxsmm/scripts/tool_test.sh 1
+
+  # required status check (branch protection); always() turns a cancelled run into a failure;
+  # a skipped same-repo PR run must not post a (passing) check under the required name
+  Status:
+    name: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'libxsmm-dnn' || 'libxsmm-dnn (tested on push)' }}
+    needs: [ Conv, Topology, FC ]
+    if: always() && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+    - name: All jobs succeeded
+      run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false
