@@ -43,6 +43,25 @@ LIBXSMM_INLINE void my_init_buf_mlp_bf16(libxsmm_bfloat16* buf, size_t size, int
   }
 }
 
+/* normalize the uint8 images of one mini-batch into the blocked NCNC input layout */
+LIBXSMM_INLINE void format_mnist_batch(const unsigned char* images, int first, int MB, int C0, int bn, int bc,
+  float* out_f32, libxsmm_bfloat16* out_bf16)
+{
+  const int _bn = (MB % bn == 0) ? bn : MB;
+  int _i, _j;
+  for (_i = 0; _i < MB; _i++) {
+    for (_j = 0; _j < C0; _j++) {
+      float val = (float)images[(size_t)(first + _i) * SIZE + _j] * (1.0f / 255.0f);
+      const size_t pos = (size_t)(_i / _bn) * C0 * _bn + (size_t)(_j / bc) * _bn * bc + (size_t)(_i % _bn) * bc + (_j % bc);
+      if ( NULL != out_f32 ) {
+        out_f32[pos] = val;
+      } else {
+        libxsmm_rne_convert_fp32_bf16( &val, out_bf16 + pos, 1 );
+      }
+    }
+  }
+}
+
 int main(int argc, char* argv[])
 {
   float **act_libxsmm, **fil_libxsmm, **delact_libxsmm, **delfil_libxsmm;
@@ -70,6 +89,7 @@ int main(int argc, char* argv[])
   int bk = 32;
   int bc = 32;
   int *C;               /* number of input feature maps, "C" */
+  int *blk;             /* feature block per activation: bc for the input, bk for all others */
   int num_layers = 0;
   int prec_bf16 = 0;
 
@@ -112,6 +132,7 @@ int main(int argc, char* argv[])
 
   if (argc > 1 && !strncmp(argv[1], "-h", 3)) {
     printf("Usage: %s iters MB bn bk bc prec_bf16 [C1 C2 ... CN-1]\n", argv[0]);
+    printf("       bc blocks the 784 input features, bk all other feature dimensions\n");
     return 0;
   }
   libxsmm_rng_set_seed(1);
@@ -139,6 +160,13 @@ int main(int argc, char* argv[])
 
   /* handle softmax config */
   C[num_layers+1] = C[num_layers];
+
+  /* the output blocking of a layer must match the input blocking of the next layer */
+  blk = (int*)malloc((num_layers+2)*sizeof(int));
+  blk[0] = (C[0] % bc == 0) ? bc : C[0];
+  for ( j = 1; j < num_layers+2; ++j ) {
+    blk[j] = (C[j] % bk == 0) ? bk : C[j];
+  }
 
 #if defined(__SSE3__)
   _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
@@ -336,17 +364,14 @@ int main(int argc, char* argv[])
       my_fuse = LIBXSMM_DNN_FC_ELTW_FUSE_NONE;
     }
     libxsmm_dnn_fc_fwd[i] = setup_libxsmm_dnn_fc_fwd(MB, C[i], C[i+1], (MB % bn == 0) ? bn : MB,
-                                             (C[i  ] % bc == 0) ? bc : C[i  ],
-                                             (C[i+1] % bk == 0) ? bk : C[i+1],
+                                             blk[i], blk[i+1],
                                              nThreads, my_fuse, my_layout, in_dt, out_dt, comp_dt );
 
     libxsmm_dnn_fc_bwd[i] = setup_libxsmm_dnn_fc_bwd(MB, C[i], C[i+1], (MB % bn == 0) ? bn : MB,
-                                             (C[i  ] % bc == 0) ? bc : C[i  ],
-                                             (C[i+1] % bk == 0) ? bk : C[i+1],
+                                             blk[i], blk[i+1],
                                              nThreads, my_fuse, in_dt, out_dt, comp_dt );
 
-    libxsmm_dnn_opt[i] = setup_libxsmm_dnn_opt( C[i], C[i+1], (C[i  ] % bc == 0) ? bc : C[i  ],
-                                            (C[i+1] % bk == 0) ? bk : C[i+1],
+    libxsmm_dnn_opt[i] = setup_libxsmm_dnn_opt( C[i], C[i+1], blk[i], blk[i+1],
                                             nThreads, lr, in_dt, out_dt, comp_dt );
 
     /* let's allocate and bind scratch */
@@ -363,11 +388,11 @@ int main(int argc, char* argv[])
 
   /* softmax+loss is treated as N+1 layer */
   libxsmm_dnn_smax_fwd = setup_libxsmm_dnn_smax_fwd( MB, C[num_layers+1], (MB % bn == 0) ? bn : MB,
-                                       (C[num_layers+1] % bk == 0) ? bk : C[num_layers+1],
+                                       blk[num_layers+1],
                                        nThreads, in_dt, out_dt, comp_dt );
 
   libxsmm_dnn_smax_bwd = setup_libxsmm_dnn_smax_bwd( MB, C[num_layers+1], (MB % bn == 0) ? bn : MB,
-                                       (C[num_layers+1] % bk == 0) ? bk : C[num_layers+1],
+                                       blk[num_layers+1],
                                        nThreads, loss_weight, in_dt, out_dt, comp_dt );
 
   if ( libxsmm_dnn_smax_fwd.scratch_size > 0 || libxsmm_dnn_smax_bwd.scratch_size > 0 ) {
@@ -387,9 +412,9 @@ int main(int argc, char* argv[])
   libxsmm_bfloat16 *input_acts_bf16 = NULL;
 
   if ( prec_bf16 == 0 ) {
-    input_acts = (float*)libxsmm_aligned_malloc( NUM_TRAIN * C[0] * sizeof(float), 2097152);
+    input_acts = (float*)libxsmm_aligned_malloc( MB * C[0] * sizeof(float), 2097152);
   } else {
-    input_acts_bf16 = (libxsmm_bfloat16*)libxsmm_aligned_malloc( NUM_TRAIN * C[0] * sizeof(libxsmm_bfloat16), 2097152);
+    input_acts_bf16 = (libxsmm_bfloat16*)libxsmm_aligned_malloc( MB * C[0] * sizeof(libxsmm_bfloat16), 2097152);
   }
 
   /* Read in input data */
@@ -398,25 +423,6 @@ int main(int argc, char* argv[])
   const char *test_image_path = "../../datasets/mnist/t10k-images.idx3-ubyte";
   const char *test_label_path = "../../datasets/mnist/t10k-labels.idx1-ubyte";
   load_mnist(train_image_path, train_label_path, test_image_path, test_label_path);
-
-  /* Format the input layer in NCNC blocked format  */
-  int  _i, _j;
-  for (_i = 0; _i < n_batches*MB; _i++) {
-    for (_j = 0; _j < C[0]; _j++) {
-      float val = (float) train_image[_i][_j];
-      int batchid = _i/MB;
-      int mb = _i % MB;
-      int _bn = (MB % bn == 0) ? bn : MB;
-      int _bc = (C[0] % bc == 0) ? bc : C[0];
-      if ( prec_bf16 == 0 ) {
-        float *cur_pos = input_acts + batchid * MB *C[0] + (mb / _bn) * C[0] * _bn + (_j / _bc) * _bn * _bc + (mb % _bn) * _bc + (_j % _bc);
-        *cur_pos = val;
-      } else {
-        libxsmm_bfloat16 *cur_pos = input_acts_bf16 + batchid * MB *C[0] + (mb / _bn) * C[0] * _bn + (_j / _bc) * _bn * _bc + (mb % _bn) * _bc + (_j % _bc);
-        libxsmm_rne_convert_fp32_bf16( &val,     cur_pos,    1 );
-      }
-    }
-  }
 
   printf("###########################################\n");
   printf("# Training MNIST with %d training samples #\n", n_batches*MB);
@@ -433,9 +439,18 @@ int main(int argc, char* argv[])
 #endif
     for (epoch_id = 0; epoch_id < n_epochs; epoch_id++) {
       for (batch_id = 0; batch_id < n_batches; batch_id++) {
+#if defined(_OPENMP)
+#       pragma omp barrier
+#endif
+        if (tid == 0) {
+          format_mnist_batch( &train_image_char[0][0], batch_id * MB, MB, C[0], bn, blk[0], input_acts, input_acts_bf16 );
+        }
+#if defined(_OPENMP)
+#       pragma omp barrier
+#endif
         if ( prec_bf16 == 0 ) {
           for ( i = 0; i < num_layers; ++i) {
-            float *input_act_ptr = (i == 0) ? input_acts + batch_id * MB * C[0] : act_libxsmm[i];
+            float *input_act_ptr = (i == 0) ? input_acts : act_libxsmm[i];
             libxsmm_dnn_fc_fwd_exec_f32( libxsmm_dnn_fc_fwd[i], fil_libxsmm[i], input_act_ptr, act_libxsmm[i+1],
                                 bias_libxsmm[i], relumask_libxsmm[i], 0, tid, scratch );
           }
@@ -454,11 +469,11 @@ int main(int argc, char* argv[])
             libxsmm_dnn_opt_exec_f32( libxsmm_dnn_opt[i], fil_libxsmm[i], delfil_libxsmm[i], 0, tid, scratch );
           }
           libxsmm_dnn_fc_bwd_exec_f32( libxsmm_dnn_fc_bwd[0], fil_libxsmm[0], delact_libxsmm[0], delact_libxsmm[0+1], delfil_libxsmm[0],
-                          input_acts + batch_id * MB * C[0], delbias_libxsmm[0], relumask_libxsmm[0], LIBXSMM_DNN_FC_PASS_BWD_W, 0, tid, scratch );
+                          input_acts, delbias_libxsmm[0], relumask_libxsmm[0], LIBXSMM_DNN_FC_PASS_BWD_W, 0, tid, scratch );
           libxsmm_dnn_opt_exec_f32( libxsmm_dnn_opt[0], fil_libxsmm[0], delfil_libxsmm[0], 0, tid, scratch );
         } else {
           for ( i = 0; i < num_layers; ++i) {
-            libxsmm_bfloat16 *input_act_ptr = (i == 0) ? input_acts_bf16 + batch_id * MB * C[0] : act_libxsmm_bf16[i];
+            libxsmm_bfloat16 *input_act_ptr = (i == 0) ? input_acts_bf16 : act_libxsmm_bf16[i];
             libxsmm_dnn_fc_fwd_exec_bf16( libxsmm_dnn_fc_fwd[i], fil_libxsmm_bf16[i], input_act_ptr, act_libxsmm_bf16[i+1],
                                  bias_libxsmm_bf16[i], relumask_libxsmm[i], 0, tid, scratch );
           }
@@ -477,7 +492,7 @@ int main(int argc, char* argv[])
             libxsmm_dnn_opt_exec_bf16( libxsmm_dnn_opt[i], fil_libxsmm_bf16[i], fil_libxsmm[i], delfil_libxsmm_bf16[i], 0, tid, scratch );
           }
           libxsmm_dnn_fc_bwd_exec_bf16( libxsmm_dnn_fc_bwd[0], fil_libxsmm_bf16[0], delact_libxsmm_bf16[0], delact_libxsmm_bf16[0+1], delfil_libxsmm_bf16[0],
-                               input_acts_bf16 + batch_id * MB * C[0], delbias_libxsmm_bf16[0], relumask_libxsmm[0], LIBXSMM_DNN_FC_PASS_BWD_W, 0, tid, scratch );
+                               input_acts_bf16, delbias_libxsmm_bf16[0], relumask_libxsmm[0], LIBXSMM_DNN_FC_PASS_BWD_W, 0, tid, scratch );
           libxsmm_dnn_opt_exec_bf16( libxsmm_dnn_opt[0], fil_libxsmm_bf16[0], fil_libxsmm[0], delfil_libxsmm_bf16[0], 0, tid, scratch );
         }
       }
@@ -504,25 +519,7 @@ int main(int argc, char* argv[])
 #ifdef TEST_ACCURACY
   /* Test accuracy */
   n_batches  = NUM_TEST/MB;
-
-  for (_i = 0; _i < n_batches * MB; _i++) {
-    for (_j = 0; _j < C[0]; _j++) {
-      float val = (float) test_image[_i][_j];
-      int batchid = _i/MB;
-      int mb = _i % MB;
-      int _bn = (MB % bn == 0) ? bn : MB;
-      int _bc = (C[0] % bc == 0) ? bc : C[0];
-      if ( prec_bf16 == 0 ) {
-        float *cur_pos = input_acts + batchid * MB *C[0] + (mb / _bn) * C[0] * _bn + (_j / _bc) * _bn * _bc + (mb % _bn) * _bc + (_j % _bc);
-        *cur_pos = val;
-      } else {
-        libxsmm_bfloat16 *cur_pos = input_acts_bf16 + batchid * MB *C[0] + (mb / _bn) * C[0] * _bn + (_j / _bc) * _bn * _bc + (mb % _bn) * _bc + (_j % _bc);
-        libxsmm_rne_convert_fp32_bf16( &val,     cur_pos,    1 );
-      }
-    }
-  }
-
-  n_batches  = NUM_TEST/MB;
+  int _i, _j;
   unsigned int hits = 0;
   unsigned int samples = 0;
 
@@ -536,9 +533,15 @@ int main(int argc, char* argv[])
     const int tid = 0;
 #endif
     for (batch_id = 0; batch_id < n_batches; batch_id++) {
+      if (tid == 0) {
+        format_mnist_batch( &test_image_char[0][0], batch_id * MB, MB, C[0], bn, blk[0], input_acts, input_acts_bf16 );
+      }
+#if defined(_OPENMP)
+#     pragma omp barrier
+#endif
       if ( prec_bf16 == 0 ) {
         for ( i = 0; i < num_layers; ++i) {
-          float *input_act_ptr = (i == 0) ? input_acts + batch_id * MB * C[0] : act_libxsmm[i];
+          float *input_act_ptr = (i == 0) ? input_acts : act_libxsmm[i];
           libxsmm_dnn_fc_fwd_exec_f32( libxsmm_dnn_fc_fwd[i], fil_libxsmm[i], input_act_ptr, act_libxsmm[i+1],
                               bias_libxsmm[i], relumask_libxsmm[i], 0, tid, scratch );
         }
@@ -571,7 +574,7 @@ int main(int argc, char* argv[])
 #       pragma omp barrier
       } else {
         for ( i = 0; i < num_layers; ++i) {
-          libxsmm_bfloat16 *input_act_ptr = (i == 0) ? input_acts_bf16 + batch_id * MB * C[0] : act_libxsmm_bf16[i];
+          libxsmm_bfloat16 *input_act_ptr = (i == 0) ? input_acts_bf16 : act_libxsmm_bf16[i];
           libxsmm_dnn_fc_fwd_exec_bf16( libxsmm_dnn_fc_fwd[i], fil_libxsmm_bf16[i], input_act_ptr, act_libxsmm_bf16[i+1],
                                bias_libxsmm_bf16[i], relumask_libxsmm[i], 0, tid, scratch );
         }
@@ -674,6 +677,7 @@ int main(int argc, char* argv[])
   free( libxsmm_dnn_fc_bwd );
 
   free( C );
+  free( blk );
 
   /* some empty lines at the end */
   printf("\n\n\n");
