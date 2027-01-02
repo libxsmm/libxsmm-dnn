@@ -719,6 +719,7 @@ int main( int argc, char* argv[] ) {
   libxsmm_free(gamma);
   libxsmm_free(beta);
 
+  LIBXSMM_UNUSED(sum);
   libxsmm_free(cache_fl);
 
   libxsmm_free(relumask);

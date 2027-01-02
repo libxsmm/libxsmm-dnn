@@ -27,7 +27,7 @@ endif
 
 ifeq ($(USE_LIBXSMM_JIT),1)
 #CCL_FLAGS += -lmkl_intel_lp64 -lmkl_core -lmkl_intel_thread  -I../../../include ../../../lib/libxsmmnoblas.a  ../../../lib/libxsmm.a
-CCL_FLAGS += -I$(DEPDIR)/include $(DEPDIR)/lib/libxsmmnoblas.a $(DEPDIR)/libxsmm/lib/libxsmm.a -ldl
+CCL_FLAGS += -I$(DEPDIR)/include $(DEPDIR)/lib/libxsmm.a -ldl
 endif
 #deflist +=
 
@@ -54,7 +54,7 @@ endif
 all: main
 
 main: main.cpp utils.cpp utils.h rtm.h EmbeddingBag.h dist.h
-	$(CXX) -o main -g -O2 -mavx512f -mrtm -std=c++11 $(DEFS) utils.cpp main.cpp -fopenmp $(CCL_FLAGS)
+	$(CXX) -o main -g -O2 -mrtm -std=c++11 $(DEFS) utils.cpp main.cpp -fopenmp $(CCL_FLAGS)
 
 clean:
 	rm -f main
