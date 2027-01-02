@@ -81,7 +81,7 @@ int main(int argc, char* argv[])
 
   libxsmm_timer_tickint l_start, l_end;
   double l_total = 0.0;
-  double gflop = 0.0;
+  double gflop = 0.0, gflop_epoch = 0.0;
   int i, j;
   double fil_size = 0.0;
   double act_size = 0.0;
@@ -421,6 +421,11 @@ int main(int argc, char* argv[])
   printf("###########################################\n");
   printf("# Training MNIST with %d training samples #\n", n_batches*MB);
   printf("###########################################\n");
+  gflop = 4.0*(double)MB*(double)C[0]*(double)C[1]; /* per mini-batch: first layer has no backward-data pass */
+  for ( i = 1; i < num_layers; ++i) {
+    gflop += 6.0*(double)MB*(double)C[i]*(double)C[i+1];
+  }
+  gflop_epoch = gflop * (double)n_batches / (1000.0*1000.0*1000.0);
   l_start = libxsmm_timer_tick();
 #if defined(_OPENMP)
 # pragma omp parallel private(i,j,epoch_id,batch_id)
@@ -432,6 +437,7 @@ int main(int argc, char* argv[])
     const int tid = 0;
 #endif
     for (epoch_id = 0; epoch_id < n_epochs; epoch_id++) {
+      const libxsmm_timer_tickint l_epoch_start = libxsmm_timer_tick();
       for (batch_id = 0; batch_id < n_batches; batch_id++) {
         if ( prec_bf16 == 0 ) {
           for ( i = 0; i < num_layers; ++i) {
@@ -481,10 +487,19 @@ int main(int argc, char* argv[])
           libxsmm_dnn_opt_exec_bf16( libxsmm_dnn_opt[0], fil_libxsmm_bf16[0], fil_libxsmm[0], delfil_libxsmm_bf16[0], 0, tid, scratch );
         }
       }
+#if defined(_OPENMP)
+#     pragma omp barrier
+#endif
+      if (tid == 0) {
+        const double l_epoch = libxsmm_timer_duration(l_epoch_start, libxsmm_timer_tick());
+        printf("Epoch %d: %.3f s (%.4g GFLOPS)\n", epoch_id, l_epoch, gflop_epoch / l_epoch);
+        fflush(stdout);
+      }
     }
   }
   l_end = libxsmm_timer_tick();
   l_total = libxsmm_timer_duration(l_start, l_end);
+  printf("Training time = %.3f s (%d epochs, %.3f s per epoch)\n", l_total, n_epochs, l_total / (double)n_epochs);
 
   gflop = 0.0;
 
@@ -492,8 +507,8 @@ int main(int argc, char* argv[])
     gflop += (6.0*(double)MB*(double)C[i]*(double)C[i+1]*(double)((double)n_epochs *(double)n_batches)) / (1000.0*1000.0*1000.0);
   }
   gflop += (4.0*(double)MB*(double)C[0]*(double)C[1]*(double)((double)n_epochs *(double)n_batches)) / (1000.0*1000.0*1000.0);
-  printf("GFLOP  = %.5g\n", gflop/(double)((double)n_epochs *(double)n_batches));
-  printf("fp time = %.5g\n", ((double)(l_total/((double)n_epochs *(double)n_batches))));
+  printf("GFLOP  = %.5g per mini-batch\n", gflop/(double)((double)n_epochs *(double)n_batches));
+  printf("fp time = %.5g s per mini-batch\n", ((double)(l_total/((double)n_epochs *(double)n_batches))));
   printf("GFLOPS  = %.5g\n", gflop/l_total);
   printf("PERFDUMP,BP,%s,%i,%i,", LIBXSMM_VERSION, nThreads, MB );
   for ( i = 0; i < num_layers; ++i ) {
